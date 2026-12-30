@@ -19,7 +19,10 @@
 // output, no unshift/splice, no recursion, and a single synchronous write,
 // so 1,000,000 lines / 10,000,000 bytes finish well inside the time caps.
 //
-// Modes:
+// Structure: findLineStarts() maps the line boundaries, reverseLines()
+// emits them back-to-front, and the bottom of the file picks between the
+// two entry modes:
+//
 //   node main.ts <file>   brief mode: read <file>, write result to stdout
 //   node main.ts          grader mode: read the only file in the input
 //                         directory (/input, or $MAKEFUN_INPUT_DIR when
@@ -32,34 +35,49 @@ import { join } from "node:path";
 
 const LF = 0x0a;
 
+/**
+ * Start offset of every line in `buf`.
+ *
+ * A new line starts after an LF only when there is a byte after it: an
+ * LF at the very end terminates the last line instead of starting
+ * another, empty one. So "a\n" has one start ([0]), "a\n\n" has two
+ * ([0, 2]), and "\n" has one ([0]).
+ *
+ * Callers must not pass an empty buffer; reverseLines handles that case
+ * before asking for boundaries.
+ */
+function findLineStarts(buf: Buffer): number[] {
+  const starts: number[] = [0];
+  let from = 0;
+  for (;;) {
+    const idx = buf.indexOf(LF, from);
+    if (idx === -1) break;
+    if (idx + 1 < buf.length) starts.push(idx + 1);
+    from = idx + 1;
+  }
+  return starts;
+}
+
 function reverseLines(buf: Buffer): Buffer {
   const len = buf.length;
   if (len === 0) {
     return Buffer.alloc(0);
   }
 
-  // Start offset of every line. A new line starts after an LF only when
-  // there is a byte after it: an LF at the very end terminates the last
-  // line instead of starting another, empty one.
-  const starts: number[] = [0];
-  let from = 0;
-  for (;;) {
-    const idx = buf.indexOf(LF, from);
-    if (idx === -1) break;
-    if (idx + 1 < len) starts.push(idx + 1);
-    from = idx + 1;
-  }
-
+  const starts = findLineStarts(buf);
   const endsWithLf = buf[len - 1] === LF;
   // Output is the same size, plus one LF when the last input line had none.
   const out = Buffer.alloc(endsWithLf ? len : len + 1);
 
-  let pos = 0;
+  // writePos is the next free byte in `out`; it advances by each emitted
+  // line's length plus its terminating LF, and lands exactly on
+  // out.length when the loop finishes.
+  let writePos = 0;
   for (let k = starts.length - 1; k >= 0; k--) {
     const start = starts[k];
     // A line runs up to (but not including) the LF before the next line's
     // start; the last line runs to the end of the file, minus its LF if
-    // it had one.
+    // it had one. The LF itself is re-emitted below, never copied.
     const end =
       k + 1 < starts.length
         ? starts[k + 1] - 1
@@ -67,11 +85,11 @@ function reverseLines(buf: Buffer): Buffer {
           ? len - 1
           : len;
     if (end > start) {
-      buf.copy(out, pos, start, end);
-      pos += end - start;
+      buf.copy(out, writePos, start, end);
+      writePos += end - start;
     }
-    out[pos] = LF;
-    pos += 1;
+    out[writePos] = LF;
+    writePos += 1;
   }
   return out;
 }
